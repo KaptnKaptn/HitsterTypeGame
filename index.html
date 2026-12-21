@@ -10259,7 +10259,17 @@ async function pickDevice() {
   const j = await api("GET", "/me/player/devices");
   const d = (j && j.devices) || [];
   if (!d.length) return null;
-  return (d.find(x => x.is_active) || d.find(x => x.type === "Smartphone") || d[0]).id;
+  return d.find(x => x.is_active) || d.find(x => x.type === "Smartphone") || d[0];
+}
+// Volume ducking: hide the moment before the jump. Only used when the device allows remote volume.
+async function setVolume(dev, pct) {
+  try { await api("PUT", "/me/player/volume?volume_percent=" + pct + "&device_id=" + encodeURIComponent(dev), null); } catch (e) {}
+}
+async function restoreVolume() {
+  const r = LS.get("restoreVol", null);
+  if (!r) return;
+  LS.set("restoreVol", null);
+  await setVolume(r.dev, r.pct);
 }
 
 // ---------- playback ----------------------------------------------------------
@@ -10267,8 +10277,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const mmss = ms => Math.floor(ms / 60000) + ":" + String(Math.floor(ms / 1000) % 60).padStart(2, "0");
 // Spotify sometimes ignores position_ms when it has to wake a device, so check and seek if needed.
 async function ensurePosition(dev, id, pos) {
-  for (let i = 0; i < 4; i++) {
-    await sleep(i === 0 ? 900 : 1200);
+  for (let i = 0; i < 5; i++) {
+    await sleep(i === 0 ? 350 : 600);
     let st = null;
     try { st = await api("GET", "/me/player"); } catch (e) {}
     const prog = st && st.item && st.item.id === id ? st.progress_ms : null;
@@ -10293,13 +10303,27 @@ async function play() {
       const lo = 5000, hi = dur - snip * 1000 - 3000;
       pos = hi > lo ? Math.floor(lo + Math.random() * (hi - lo)) : 0;
     }
-    const dev = await pickDevice();
-    if (!dev) { setStatus("No Spotify app found. Open the Spotify app, play any song for a second, then tap ▶ again.", true); showMain("▶"); return; }
-    await api("PUT", "/me/player/play?device_id=" + encodeURIComponent(dev), { uris: ["spotify:track:" + id], position_ms: pos });
+    await restoreVolume();
+    const d = await pickDevice();
+    if (!d) { setStatus("No Spotify app found. Open the Spotify app, play any song for a second, then tap ▶ again.", true); showMain("▶"); return; }
+    const dev = d.id;
+    let ducked = false;
+    try {
+      if (pos > 0) {
+        if (!d.is_active) { try { await api("PUT", "/me/player", { device_ids: [dev], play: false }); await sleep(400); } catch (e) {} }
+        if (d.supports_volume !== false && d.volume_percent > 0) {
+          LS.set("restoreVol", { dev, pct: d.volume_percent });
+          await setVolume(dev, 0);
+          ducked = true;
+        }
+      }
+      await api("PUT", "/me/player/play?device_id=" + encodeURIComponent(dev), { uris: ["spotify:track:" + id], position_ms: pos });
+      if (pos > 0) await ensurePosition(dev, id, pos);
+    } finally {
+      if (ducked) await restoreVolume();
+    }
     $("stop").hidden = false;
     if (mode === "snippet") {
-      setStatus("Jumping to a random spot…");
-      if (pos > 0) await ensurePosition(dev, id, pos);
       setStatus("♪ Listen… (" + snip + " s, starting at " + mmss(pos) + ")");
       timer = setTimeout(async () => {
         try { await api("PUT", "/me/player/pause"); } catch (e) {}
@@ -10418,6 +10442,7 @@ function initUI() {
 
   await handleRedirect();
   initUI();
+  if (LS.get("restoreVol", null) && await accessToken()) restoreVolume();
   window.addEventListener("hashchange", () => { if (trackId()) play(); });
   if (!id) {
     setStatus("Scan a card to start.");
