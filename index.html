@@ -10186,7 +10186,7 @@ const LS = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
 };
-let timer = null;
+let timer = null, run = null;
 
 const code = () => decodeURIComponent(location.hash.slice(1));
 const trackId = () => TRACKS[code()];
@@ -10275,57 +10275,92 @@ async function restoreVolume() {
 // ---------- playback ----------------------------------------------------------
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const mmss = ms => Math.floor(ms / 60000) + ":" + String(Math.floor(ms / 1000) % 60).padStart(2, "0");
-// Spotify sometimes ignores position_ms when it has to wake a device, so check and seek if needed.
-async function ensurePosition(dev, id, pos) {
-  for (let i = 0; i < 5; i++) {
-    await sleep(i === 0 ? 350 : 600);
+// Every start of a song gets its own number, kept in localStorage so that all open tabs see it (the phone's
+// camera app opens a new tab per card). Work from an older card stops as soon as a newer one has begun, so two
+// cards can never send jumps, volume changes or pauses to Spotify at the same time.
+function newRun() { const r = Date.now() + "-" + rand(4); LS.set("run", r); run = r; return r; }
+const isCurrent = r => run === r && LS.get("run", r) === r;
+
+// Spotify may play a different copy of the same recording and then reports that copy's id, so an equal name and
+// (nearly) equal length also count as the same song.
+function sameTrack(item, id, info) {
+  if (!item) return false;
+  if (item.id === id || (item.linked_from && item.linked_from.id === id)) return true;
+  return !!info && item.name === info.name && Math.abs(item.duration_ms - info.duration_ms) < 3000;
+}
+
+// Spotify sometimes ignores position_ms when it has to wake a device. Its status is often seconds out of date
+// though, so a "wrong" answer alone is no reason to jump: every extra jump is heard as the snippet starting over.
+// We only watch, and jump ONCE, after two answers in a row show our song running from its beginning.
+async function ensurePosition(r, dev, id, info, pos) {
+  const t0 = Date.now();
+  let fromStart = 0, lastProg = -1;
+  while (Date.now() - t0 < 4000) {
+    await sleep(450);
+    if (!isCurrent(r)) return;
     let st = null;
     try { st = await api("GET", "/me/player"); } catch (e) {}
-    const prog = st && st.item && st.item.id === id ? st.progress_ms : null;
-    if (prog !== null && prog >= pos - 2000) return true;
-    try { await api("PUT", "/me/player/seek?position_ms=" + pos + "&device_id=" + encodeURIComponent(dev)); } catch (e) {}
+    if (!isCurrent(r)) return;
+    if (!st || !st.is_playing || st.progress_ms == null) continue;
+    const prog = st.progress_ms, elapsed = Date.now() - t0;
+    // In the right place: a little after the requested position, by no more than the time that has passed.
+    if (prog >= pos - 2000 && prog <= pos + elapsed + 3000) return;
+    // Started from 0:00 instead: progress is about the time passed, and it moves. Old answers do neither.
+    if (sameTrack(st.item, id, info) && prog <= elapsed + 1500 && prog > lastProg) { fromStart++; lastProg = prog; }
+    else { fromStart = 0; lastProg = -1; }
+    if (fromStart >= 2) {
+      try { await api("PUT", "/me/player/seek?position_ms=" + pos + "&device_id=" + encodeURIComponent(dev)); } catch (e) {}
+      await sleep(300);                       // let the jump happen before the volume comes back
+      return;
+    }
   }
-  return false;
 }
 async function play() {
   const id = trackId();
   if (!id) { setStatus("This card is not in the deck.", true); return; }
   clearTimeout(timer);
+  const r = newRun();
   $("main").onclick = play;
   $("scanBtn").hidden = false;
   setStatus("Starting…");
   try {
     const mode = LS.get("mode", "full"), snip = LS.get("snip", 30);
-    let pos = 0;
+    let pos = 0, info = null;
     if (mode === "snippet") {
       let dur = 150000;
-      try { dur = (await api("GET", "/tracks/" + id)).duration_ms; } catch (e) {}
+      try { info = await api("GET", "/tracks/" + id); dur = info.duration_ms; } catch (e) {}
       const lo = 5000, hi = dur - snip * 1000 - 3000;
       pos = hi > lo ? Math.floor(lo + Math.random() * (hi - lo)) : 0;
     }
     await restoreVolume();
     const d = await pickDevice();
+    if (!isCurrent(r)) return;
     if (!d) { setStatus("No Spotify app found. Open the Spotify app, play any song for a second, then tap ▶ again.", true); showMain("▶"); return; }
     const dev = d.id;
     let ducked = false;
     try {
       if (pos > 0) {
         if (!d.is_active) { try { await api("PUT", "/me/player", { device_ids: [dev], play: false }); await sleep(400); } catch (e) {} }
+        if (!isCurrent(r)) return;
         if (d.supports_volume !== false && d.volume_percent > 0) {
           LS.set("restoreVol", { dev, pct: d.volume_percent });
           await setVolume(dev, 0);
           ducked = true;
+          // A newer card took over while we were muting: undo it, or that song would stay silent.
+          if (!isCurrent(r)) { await setVolume(dev, d.volume_percent); return; }
         }
       }
       await api("PUT", "/me/player/play?device_id=" + encodeURIComponent(dev), { uris: ["spotify:track:" + id], position_ms: pos });
-      if (pos > 0) await ensurePosition(dev, id, pos);
+      if (pos > 0) await ensurePosition(r, dev, id, info, pos);
     } finally {
-      if (ducked) await restoreVolume();
+      if (ducked && isCurrent(r)) await restoreVolume();   // otherwise the newer card restores it
     }
+    if (!isCurrent(r)) return;
     $("stop").hidden = false;
     if (mode === "snippet") {
       setStatus("♪ Listen… (" + snip + " s, starting at " + mmss(pos) + ")");
       timer = setTimeout(async () => {
+        if (!isCurrent(r)) return;             // another tab is playing a newer card; do not pause that one
         try { await api("PUT", "/me/player/pause"); } catch (e) {}
         setStatus("Snippet over. Tap ↻ to hear another one.");
         showMain("↻");
@@ -10335,6 +10370,7 @@ async function play() {
     }
     showMain("↻");
   } catch (e) {
+    if (!isCurrent(r)) return;
     if (e.code === "login") { showLogin(); return; }
     if (e.code === 403) setStatus("Spotify says this needs a Premium account.", true);
     else if (e.code === 404) setStatus("No active Spotify device. Open the Spotify app and tap ▶ again.", true);
@@ -10345,7 +10381,9 @@ async function play() {
 }
 async function stop() {
   clearTimeout(timer);
+  newRun();                                    // cancels a start that is still in progress
   try { await api("PUT", "/me/player/pause"); } catch (e) {}
+  await restoreVolume();
   setStatus("Stopped.");
   showMain("▶");
 }
@@ -10366,7 +10404,8 @@ function loadCard(c) { if (code() === c) play(); else location.hash = c; }
 async function openScanner() {
   if (!window.jsQR) { setStatus("The scanner could not load. Use your normal camera app instead.", true); return; }
   clearTimeout(timer);
-  api("PUT", "/me/player/pause").catch(() => {});      // stop the previous song
+  newRun();
+  api("PUT", "/me/player/pause").catch(() => {}).then(restoreVolume);      // stop the previous song
   $("scanner").hidden = false;
   $("scanMsg").textContent = "Point the camera at a card’s QR code";
   try {
